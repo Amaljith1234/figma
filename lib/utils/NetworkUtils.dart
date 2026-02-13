@@ -4,15 +4,10 @@ import 'package:http/http.dart' as http;
 class NetworkUtils {
   static const String BASE_URL = "https://frijo.noviindus.in/api/";
 
-
   static const String OTP_VERIFIED = "otp_verified";
-
   static const String CATEGORY_LIST = "category_list";
-
   static const String HOME = "home";
-
   static const String MY_FEED_POST = "my_feed";
-
   static const String MY_FEED_GET = "my_feed";
 
 

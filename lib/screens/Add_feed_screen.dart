@@ -1,12 +1,12 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:http/http.dart' as http;
-import 'package:http_parser/http_parser.dart';
-import 'package:mime/mime.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
+
+import '../core/theme/app_colors.dart';
+import '../presentation/providers/add_feed_provider.dart';
+import '../presentation/providers/category_provider.dart';
 
 class AddFeedScreen extends StatefulWidget {
   final String? accessToken;
@@ -22,23 +22,14 @@ class _AddFeedScreenState extends State<AddFeedScreen> {
   File? _video;
   VideoPlayerController? _videoController;
 
-  List<Map<String, dynamic>> categories = [];
-  List<int> selectedCategories = [];
-
-  bool _isUploading = false;
-  double _progress = 0.0;
-
   final ImagePicker _picker = ImagePicker();
-
-  static const Color darkBackgroundColor = Color(0xFF1A1A1A);
-  static const Color primaryTextColor = Colors.white;
-  static const Color secondaryTextColor = Colors.grey;
-  static const Color accentRed = Color(0xFFE53935);
 
   @override
   void initState() {
     super.initState();
-    fetchCategories();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      context.read<CategoryProvider>().fetchCategories();
+    });
   }
 
   @override
@@ -46,16 +37,6 @@ class _AddFeedScreenState extends State<AddFeedScreen> {
     _descController.dispose();
     _videoController?.dispose();
     super.dispose();
-  }
-
-  Future<void> fetchCategories() async {
-    final response = await http.get(Uri.parse('https://frijo.noviindus.in/api/home'));
-    if (response.statusCode == 200 || response.statusCode == 202) {
-      final jsonData = jsonDecode(response.body);
-      setState(() {
-        categories = List<Map<String, dynamic>>.from(jsonData['category_dict'] ?? []);
-      });
-    }
   }
 
   Future<void> pickThumbnail() async {
@@ -66,17 +47,18 @@ class _AddFeedScreenState extends State<AddFeedScreen> {
   Future<void> pickVideo() async {
     final XFile? picked = await _picker.pickVideo(source: ImageSource.gallery);
     if (picked != null) {
-      final controller = VideoPlayerController.file(File(picked.path));
-      await controller.initialize();
-      final duration = controller.value.duration;
-      if (!picked.name.endsWith('.mp4')) {
+      if (!picked.name.toLowerCase().endsWith('.mp4')) {
         ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Only MP4 videos are allowed')));
         return;
       }
+      final controller = VideoPlayerController.file(File(picked.path));
+      await controller.initialize();
+      final duration = controller.value.duration;
       if (duration.inMinutes > 5) {
         ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Video must be less than 5 minutes')));
+        controller.dispose();
         return;
       }
       setState(() {
@@ -87,388 +69,378 @@ class _AddFeedScreenState extends State<AddFeedScreen> {
   }
 
   Future<void> submitFeed() async {
-    debugPrint('submitFeed called');
-
-    if (_descController.text.isEmpty ||
+    final addProvider = context.read<AddFeedProvider>();
+    if (_descController.text.trim().isEmpty ||
         _thumbnail == null ||
         _video == null ||
-        selectedCategories.isEmpty) {
+        addProvider.selectedCategoryIds.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('All fields are required')));
+          const SnackBar(content: Text('Please add video, thumbnail, description and at least one category')));
       return;
     }
 
-    setState(() {
-      _isUploading = true;
-      _progress = 0.0;
-    });
-
-    final prefs = await SharedPreferences.getInstance();
-    final accessToken = prefs.getString('access_token');
-    if (accessToken == null) {
-      setState(() => _isUploading = false);
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('User not logged in')));
-      return;
-    }
-
-    try {
-      final uri = Uri.parse('https://frijo.noviindus.in/api/my_feed');
-      final request = http.MultipartRequest('POST', uri);
-      request.headers['Authorization'] = 'Bearer $accessToken';
-      request.fields['desc'] = _descController.text;
-      request.fields['category'] = selectedCategories.join(',');
-
-      final thumbMime = lookupMimeType(_thumbnail!.path)?.split('/') ?? ['image', 'jpeg'];
-      request.files.add(await http.MultipartFile.fromPath(
-        'image',
-        _thumbnail!.path,
-        contentType: MediaType(thumbMime[0], thumbMime[1]),
-      ));
-
-      final videoMime = lookupMimeType(_video!.path)?.split('/') ?? ['video', 'mp4'];
-      request.files.add(await http.MultipartFile.fromPath(
-        'video',
-        _video!.path,
-        contentType: MediaType(videoMime[0], videoMime[1]),
-      ));
-
-      final streamedResponse = await request.send();
-      final totalBytes = _thumbnail!.lengthSync() + _video!.lengthSync();
-      int bytesSent = 0;
-      final responseBytes = <int>[];
-
-      streamedResponse.stream.listen(
-            (chunk) {
-          bytesSent += chunk.length;
-          responseBytes.addAll(chunk);
-          setState(() {
-            _progress = bytesSent / totalBytes;
-          });
-        },
-        onDone: () async {
-          setState(() {
-            _isUploading = false;
-            _progress = 0.0;
-          });
-
-          final response = http.Response.bytes(
-            responseBytes,
-            streamedResponse.statusCode,
-            request: streamedResponse.request,
-          );
-
-          if (response.statusCode == 200 ||
-              response.statusCode == 201 ||
-              response.statusCode == 202) {
-            ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Feed uploaded successfully')));
-            Navigator.pop(context);
-          } else {
-            ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Upload failed: ${response.body}')));
-          }
-        },
-        onError: (e) {
-          debugPrint('Upload error: $e');
-          setState(() {
-            _isUploading = false;
-            _progress = 0.0;
-          });
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('Upload error: $e')));
-        },
-        cancelOnError: true,
-      );
-    } catch (e) {
-      debugPrint('Exception caught: $e');
-      setState(() {
-        _isUploading = false;
-        _progress = 0.0;
-      });
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Error: $e')));
+    final success = await addProvider.postFeed(
+      description: _descController.text.trim(),
+      thumbnailPath: _thumbnail!.path,
+      videoPath: _video!.path,
+    );
+    if (!mounted) return;
+    if (success) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Post shared successfully')));
+      Navigator.pop(context);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(addProvider.errorMessage ?? 'Upload failed')));
     }
   }
 
-  // Upload Button
-  Widget _buildUploadButton() {
-    return GestureDetector(
-      onTap: _isUploading ? null : submitFeed,
-      child: Container(
-        height: 50,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: _isUploading
-              ? secondaryTextColor.withOpacity(0.3)
-              : primaryTextColor,
-          borderRadius: BorderRadius.circular(25),
-        ),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Text(
-              _isUploading ? 'Uploading...' : 'Upload Feed',
-              style: TextStyle(
-                color: _isUploading
-                    ? primaryTextColor.withOpacity(0.5)
-                    : darkBackgroundColor,
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            if (!_isUploading)
-              Align(
-                alignment: Alignment.centerRight,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 8.0),
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: const BoxDecoration(
-                      color: accentRed,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.arrow_forward_ios,
-                        color: primaryTextColor, size: 20),
-                  ),
-                ),
-              ),
-            if (_isUploading)
-              Positioned.fill(
-                child: Center(
-                  child: SizedBox(
-                    width: 24,
-                    height: 24,
-                    child: CircularProgressIndicator(
-                      value: _progress.clamp(0.0, 0.99),
-                      color: accentRed,
-                      strokeWidth: 3,
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  InputDecoration _darkInputDecoration(String labelText) {
-    return InputDecoration(
-      labelText: labelText,
-      labelStyle: const TextStyle(color: secondaryTextColor),
-      floatingLabelStyle: const TextStyle(color: accentRed),
-      contentPadding:
-      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      filled: true,
-      fillColor: Colors.black,
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(
-            color: secondaryTextColor.withOpacity(0.3), width: 1),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: accentRed, width: 2),
-      ),
-    );
-  }
   @override
   Widget build(BuildContext context) {
+    final addProvider = context.watch<AddFeedProvider>();
     return Scaffold(
-      backgroundColor: darkBackgroundColor,
+      backgroundColor: AppColors.surfaceWhite,
       appBar: AppBar(
-        title: const Text(
-          'Add New Feed',
-          style: TextStyle(color: primaryTextColor),
-        ),
-        backgroundColor: darkBackgroundColor,
-        iconTheme: const IconThemeData(color: primaryTextColor),
+        backgroundColor: AppColors.surfaceWhite,
         elevation: 0,
+        leading: Padding(
+          padding: const EdgeInsets.all(8.0),
+          child: CircleAvatar(
+            backgroundColor: AppColors.scaffoldBgGray,
+            child: IconButton(
+              icon: const Icon(Icons.arrow_back_ios_new_rounded, color: AppColors.primaryText, size: 20),
+              onPressed: () => Navigator.pop(context),
+              padding: EdgeInsets.zero,
+            ),
+          ),
+        ),
+        title: const Text(
+          'Add Feed',
+          style: TextStyle(color: AppColors.primaryText, fontSize: 18, fontWeight: FontWeight.w600),
+        ),
+        centerTitle: true,
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: Material(
+              color: AppColors.accentRed,
+              borderRadius: BorderRadius.circular(24),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(24),
+                onTap: addProvider.isUploading ? null : submitFeed,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  child: addProvider.isUploading
+                      ? SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(value: addProvider.progress > 0 ? addProvider.progress : null, color: AppColors.textOnDark, strokeWidth: 2),
+                        )
+                      : const Text('Share Post', style: TextStyle(color: AppColors.textOnDark, fontWeight: FontWeight.w600, fontSize: 14)),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Create & Upload',
-              style: TextStyle(
-                color: primaryTextColor,
-                fontSize: 24,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Add video, image, and a description to share your creation.',
-              style: TextStyle(color: secondaryTextColor, fontSize: 14),
-            ),
-            const SizedBox(height: 24),
-
-            TextField(
-              controller: _descController,
-              style: const TextStyle(color: primaryTextColor),
-              decoration: _darkInputDecoration('Description'),
-              maxLines: 3,
-            ),
-            const SizedBox(height: 24),
-
-            const Text(
-              'Media Files',
-              style: TextStyle(
-                  color: primaryTextColor,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 12),
-
-            GestureDetector(
-              onTap: pickThumbnail,
-              child: Container(
-                height: 120,
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: Colors.black,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                      color: secondaryTextColor.withOpacity(0.3)),
-                ),
-                child: _thumbnail != null
-                    ? ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: Image.file(_thumbnail!, fit: BoxFit.cover),
-                )
-                    : Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.image_outlined,
-                          color: secondaryTextColor, size: 30),
-                      const SizedBox(height: 4),
-                      Text('Pick Thumbnail',
-                          style: TextStyle(
-                              color: secondaryTextColor)),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+            _buildVideoUploadCard(),
             const SizedBox(height: 16),
-            GestureDetector(
-              onTap: pickVideo,
-              child: Container(
-                height: 180,
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: Colors.black,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                      color: secondaryTextColor.withOpacity(0.3)),
-                ),
-                child: _video != null &&
-                    _videoController != null &&
-                    _videoController!.value.isInitialized
-                    ? ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: AspectRatio(
-                    aspectRatio:
-                    _videoController!.value.aspectRatio,
-                    child: VideoPlayer(_videoController!),
-                  ),
-                )
-                    : Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.videocam_outlined,
-                          color: accentRed, size: 30),
-                      const SizedBox(height: 4),
-                      Text('Pick Video (MP4, <= 5 min)',
-                          style: TextStyle(
-                              color: secondaryTextColor)),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+            _buildThumbnailCard(),
             const SizedBox(height: 24),
-
-            const Text(
-              'Select Category',
-              style: TextStyle(
-                  color: primaryTextColor,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 12),
-
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: categories.map((cat) {
-                final id = int.tryParse(cat['id'].toString()) ?? 0;
-                final isSelected = selectedCategories.contains(id);
-                return ChoiceChip(
-                  label: Text(cat['title'] ?? ''),
-                  selected: isSelected,
-                  selectedColor: accentRed,
-                  backgroundColor: Colors.black,
-                  labelStyle: TextStyle(
-                    color: isSelected
-                        ? primaryTextColor
-                        : secondaryTextColor,
-                    fontWeight: isSelected
-                        ? FontWeight.bold
-                        : FontWeight.normal,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(20),
-                    side: BorderSide(
-                      color: isSelected
-                          ? accentRed
-                          : secondaryTextColor.withOpacity(0.3),
-                    ),
-                  ),
-                  onSelected: (selected) {
-                    setState(() {
-                      if ((cat['title'] ?? '').toLowerCase() ==
-                          'all categories') {
-                        selectedCategories.clear();
-                        if (selected) {
-                          selectedCategories.add(id);
-                        }
-                      } else {
-                        final allCategory = categories.firstWhere(
-                              (c) =>
-                          (c['title'] ?? '').toLowerCase() ==
-                              'all categories',
-                          orElse: () => {},
-                        );
-                        if (allCategory.isNotEmpty) {
-                          final allId = int.tryParse(
-                              allCategory['id'].toString());
-                          if (allId != null) {
-                            selectedCategories.remove(allId);
-                          }
-                        }
-                        if (selected) {
-                          selectedCategories.add(id);
-                        } else {
-                          selectedCategories.remove(id);
-                        }
-                      }
-                    });
-                  },
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 40),
-            _buildUploadButton(),
+            _buildDescriptionSection(),
+            const SizedBox(height: 24),
+            _buildCategoriesSection(),
+            const SizedBox(height: 100),
           ],
         ),
       ),
     );
   }
+
+  Widget _buildVideoUploadCard() {
+    return GestureDetector(
+      onTap: pickVideo,
+      child: Container(
+        width: double.infinity,
+        height: 180,
+        decoration: BoxDecoration(
+          color: AppColors.surfaceWhite,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AppColors.borderGrey, width: 2, strokeAlign: BorderSide.strokeAlignInside),
+        ),
+        child: _video != null && _videoController != null && _videoController!.value.isInitialized
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    VideoPlayer(_videoController!),
+                    Center(
+                      child: Icon(Icons.play_circle_fill_rounded, color: AppColors.textOnDark.withOpacity(0.9), size: 56),
+                    ),
+                  ],
+                ),
+              )
+            : Stack(
+                alignment: Alignment.center,
+                children: [
+                  CustomPaint(
+                    size: Size.infinite,
+                    painter: _DashedBorderPainter(),
+                  ),
+                  Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.upload_rounded, color: AppColors.secondaryText, size: 48),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Select a video from gallery',
+                        style: TextStyle(color: AppColors.secondaryText, fontSize: 15),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildThumbnailCard() {
+    return GestureDetector(
+      onTap: pickThumbnail,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: BoxDecoration(
+          color: AppColors.surfaceWhite,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AppColors.borderGrey),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.add_photo_alternate_outlined, color: AppColors.secondaryText, size: 28),
+            const SizedBox(width: 14),
+            Expanded(
+              child: _thumbnail != null
+                  ? Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.file(_thumbnail!, width: 56, height: 56, fit: BoxFit.cover),
+                        ),
+                        const SizedBox(width: 12),
+                        Text('Thumbnail added', style: TextStyle(color: AppColors.primaryText, fontWeight: FontWeight.w500)),
+                      ],
+                    )
+                  : const Text('Add a thumbnail', style: TextStyle(color: AppColors.primaryText, fontSize: 15)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDescriptionSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Add Description',
+          style: TextStyle(color: AppColors.primaryText, fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _descController,
+          maxLines: 4,
+          style: const TextStyle(color: AppColors.primaryText, fontSize: 15),
+          decoration: InputDecoration(
+            hintText: 'Write something about your post...',
+            hintStyle: TextStyle(color: AppColors.secondaryText.withOpacity(0.8), fontSize: 15),
+            filled: true,
+            fillColor: AppColors.surfaceWhite,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: AppColors.borderGrey)),
+            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: AppColors.borderGrey)),
+            focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: const BorderSide(color: AppColors.accentRed, width: 1.5)),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _showViewAllCategories() {
+    final categoryProvider = context.read<CategoryProvider>();
+    final addProvider = context.read<AddFeedProvider>();
+    final all = categoryProvider.categories.where((c) => c.title.toLowerCase() != 'all categories').toList();
+    if (all.isEmpty) return;
+    final selectedNotifier = ValueNotifier<List<int>>(List.from(addProvider.selectedCategoryIds));
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: AppColors.surfaceWhite,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) => DraggableScrollableSheet(
+        initialChildSize: 0.5,
+        minChildSize: 0.3,
+        maxChildSize: 0.85,
+        expand: false,
+        builder: (context, scrollController) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Center(
+                child: Container(width: 40, height: 4, decoration: BoxDecoration(color: AppColors.grey300, borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 16),
+              const Text('All Categories', style: TextStyle(color: AppColors.primaryText, fontSize: 18, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 16),
+              Expanded(
+                child: ValueListenableBuilder<List<int>>(
+                  valueListenable: selectedNotifier,
+                  builder: (context, selectedIds, _) {
+                    return SingleChildScrollView(
+                      controller: scrollController,
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: all.map((cat) {
+                          final id = cat.id;
+                          final title = cat.title;
+                          final isSelected = selectedIds.contains(id);
+                          return FilterChip(
+                            label: Text(title, style: TextStyle(fontSize: 13, color: isSelected ? AppColors.chipSelectedText : AppColors.secondaryText)),
+                            selected: isSelected,
+                            selectedColor: AppColors.chipSelectedBg,
+                            backgroundColor: AppColors.inputBg,
+                            checkmarkColor: AppColors.chipSelectedText,
+                            side: BorderSide(color: isSelected ? AppColors.chipSelectedText.withOpacity(0.5) : AppColors.borderGrey),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                            onSelected: (_) {
+                              addProvider.toggleCategory(id);
+                              selectedNotifier.value = List.from(addProvider.selectedCategoryIds);
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCategoriesSection() {
+    final categoryProvider = context.watch<CategoryProvider>();
+    final addProvider = context.watch<AddFeedProvider>();
+    final visible = categoryProvider.visibleCategories;
+    final rest = categoryProvider.restCategories;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Categories',
+              style: TextStyle(color: AppColors.primaryText, fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            Material(
+              color: AppColors.viewAllButton,
+              borderRadius: BorderRadius.circular(8),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: _showViewAllCategories,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  child: Text('View All >', style: const TextStyle(color: AppColors.textOnDark, fontSize: 14, fontWeight: FontWeight.w500)),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          height: 40,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            children: [
+              ...visible.map((cat) {
+                final id = cat.id;
+                final title = cat.title;
+                final isSelected = addProvider.selectedCategoryIds.contains(id);
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: FilterChip(
+                    label: Text(title, style: TextStyle(fontSize: 13, color: isSelected ? AppColors.chipSelectedText : AppColors.secondaryText)),
+                    selected: isSelected,
+                    selectedColor: AppColors.chipSelectedBg,
+                    backgroundColor: AppColors.inputBg,
+                    checkmarkColor: AppColors.chipSelectedText,
+                    side: BorderSide(color: isSelected ? AppColors.chipSelectedText.withOpacity(0.5) : AppColors.borderGrey),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                    onSelected: (_) => addProvider.toggleCategory(id),
+                  ),
+                );
+              }),
+              if (rest.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ActionChip(
+                    label: const Text('View All', style: TextStyle(fontSize: 13, color: AppColors.textOnDark, fontWeight: FontWeight.w500)),
+                    backgroundColor: AppColors.viewAllButton,
+                    side: BorderSide.none,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                    onPressed: _showViewAllCategories,
+                  ),
+                ),
+              ActionChip(
+                avatar: Icon(Icons.add, size: 18, color: AppColors.secondaryText),
+                label: Text('Add', style: TextStyle(fontSize: 13, color: AppColors.secondaryText)),
+                backgroundColor: AppColors.surfaceWhite,
+                side: const BorderSide(color: AppColors.borderGrey),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                onPressed: () {},
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DashedBorderPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = AppColors.borderGrey
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+    const dashWidth = 8.0;
+    const dashSpace = 6.0;
+    final path = Path()
+      ..addRRect(RRect.fromRectAndRadius(Rect.fromLTWH(0, 0, size.width, size.height), const Radius.circular(10)));
+    Path dashedPath = Path();
+    for (final metric in path.computeMetrics()) {
+      double distance = 0;
+      while (distance < metric.length) {
+        final length = (distance + dashWidth > metric.length) ? metric.length - distance : dashWidth;
+        dashedPath.addPath(metric.extractPath(distance, distance + length), Offset.zero);
+        distance += length + dashSpace;
+      }
+    }
+    canvas.drawPath(dashedPath, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
